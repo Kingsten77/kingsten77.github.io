@@ -2290,9 +2290,10 @@ class BSP{
   this.disptris=[];{let u=this.bytes(48),d=new DataView(u.buffer,u.byteOffset,u.byteLength);for(let i=0;i+2<=u.length;i+=2)this.disptris.push(d.getUint16(i,true))}
 
   this.pakData=this.bytes(40);this.pakEntries=new Map();this.parsePak();
-  // Strict map mode: skip the static-prop GameLump entirely. Only eligible
-  // prop_physics entities from the BSP entity lump may become loaded props.
+  // Load BSP static props too, then route them through the same movable
+  // prop_physics path used by props created from the player Spawnmenu.
   this.staticProps=[];this.gameLumpWarnings=[];
+  this.parseGameLump();
   this.buildModelEntities();
   this.buildFaces();
  }
@@ -2375,14 +2376,13 @@ class BSP{
     if(cls!=='prop_physics')continue;
     const model=String(firstKeyValue(e,'model')||'').trim();
     if(!model||model[0]==='*')continue;
-    const spawnflags=Number(firstKeyValue(e,'spawnflags')||0)||0;
-    const frozen=(spawnflags&PROP_SF.MOTIONDISABLED)!==0;
+    // Map props deliberately use the Spawnmenu prop defaults. BSP spawnflags,
+    // parenting and map constraints must not make a map prop behave differently
+    // from a freshly spawned prop in this runtime.
+    const spawnflags=0;
+    const frozen=false;
     const targetName=String(firstKeyValue(e,'targetname')||'').trim().toLowerCase();
-    const parentName=String(firstKeyValue(e,'parentname')||'').trim();
-    // Constrained/parented props are not instantiated here at all: this runtime
-    // has no joint solver, so making any collision body for them is misleading.
-    if(parentName)continue;
-    if(targetName&&constrainedNames.has(targetName))continue;
+    const parentName='';
 
     const originText=String(firstKeyValue(e,'origin')||'0 0 0').trim();
     const origin=originText.split(/\s+/).map(Number);
@@ -2418,6 +2418,15 @@ class BSP{
     }else{
       this.errorModels.push({model,origin:origin.slice(0,3),angles,source:'entity',dynamic:true,entity:e,propPhysics});
     }
+  }
+  // Route BSP static-prop lump entries through the same spawned-prop entity list
+  // used by the sandbox spawnmenu, instead of leaving them in the legacy static-prop path.
+  for(const prop of this.staticProps||[]){
+    const model=String(prop?.model||'').trim();
+    if(!/^models\/.+\.mdl$/i.test(model)||!Array.isArray(prop.origin)||!prop.origin.slice(0,3).every(Number.isFinite))continue;
+    const entity={classname:'prop_physics',model,origin:prop.origin.join(' '),angles:prop.angles.join(' '),spawnflags:'0',skin:Number(prop.skin)||0};
+    const propPhysics={spawnflags:0,mass:0,massScale:1,inertiaScale:1,physicsDamageScale:1,friction:.8,restitution:.05,gravity:1,damping:.01,angulardamping:.01};
+    this.errorModels.push({model,origin:prop.origin.slice(),angles:prop.angles.slice(),skin:Number(prop.skin)||0,body:Number(prop.body)||0,source:'entity',dynamic:true,staticCollision:false,classname:'prop_physics',entity,propPhysics,fromStaticPropLump:true});
   }
  }
  entityTransform(e){
@@ -8280,14 +8289,9 @@ const renderer={
         if(String(entity?.parentname||'').trim())return false;
         return true;
       }
-      const flags=Number(entity?.spawnflags)||0;
-      const parent=String(entity?.parentname||'').trim();
-      if(parent)return false;
-      if(e.source==='entity'&&e.dynamic===true&&!e.staticCollision)
-        return (flags&PROP_SF.MOTIONDISABLED)===0;
-      if(e.source==='entity-static'&&e.staticCollision===true&&e.dynamic===false)
-        return (flags&PROP_SF.MOTIONDISABLED)!==0;
-      return false;
+      // Every map prop is intentionally normalized to the same movable
+      // prop_physics behavior as a player Spawnmenu spawn.
+      return e.dynamic===true&&!e.staticCollision&&e.source==='entity';
     });
     const modelAssetSets=new Map();
     for(let i=0;i<modelList.length;i+=8){
@@ -8333,16 +8337,25 @@ const renderer={
         // Both eligible dynamic props and frozen static collision models use the
         // model's actual PHY data when available. Static entries get an immovable
         // body for collision, but never join dynamic prop simulation.
-        e.collision=(e.dynamic===true||e.staticCollision===true)?parsePHY(modelSet?.phy):null;
-        if((e.dynamic===true||e.staticCollision===true)&&e.collision?.mins)e.mins=e.collision.mins.slice();
-        if((e.dynamic===true||e.staticCollision===true)&&e.collision?.maxs)e.maxs=e.collision.maxs.slice();
+        e.collision=e.dynamic===true?parsePHY(modelSet?.phy):null;
+        e.phyData=e.collision;
         this.loadedModels++;
-        if(e.dynamic===true||e.staticCollision===true){
-          if(e.staticCollision){e.motionDisabled=true;e.kinematic=true;e.classname='map_static_collision';e.entityType='static_collision';e.spawned=false;e.mapStaticCollision=true}
-          e.physicsBody=physicsWorld.addBody(e,e.mins,e.maxs,e.collision);
-          if(e.staticCollision){e.physicsBody.motionDisabled=true;e.physicsBody.kinematic=true;e.physicsBody.invMass=0;e.physicsBody.vel=[0,0,0];e.physicsBody.angVel=[0,0,0];e.physicsBody.awake=false;e.physicsBody.asleep=true}
-          if(e.physicsBody.kinematic){e.physicsBody.entity.origin=e.origin.slice();e.physicsBody.pos=e.origin.slice();e.physicsBody.angles=e.angles.slice()}
+        if(e.dynamic===true){
+          // Match spawnProp exactly: same bounds-based physics body creation,
+          // movable gravity, wake behavior, and spawned-prop tracking.
+          e.motionDisabled=false;e.kinematic=false;e.spawned=true;e.entityType='prop';
+          e.physicsBody=physicsWorld.addBody(e,e.mins,e.maxs,null);
+          e.physicsBody.kinematic=false;e.physicsBody.motionDisabled=false;
+          e.physicsBody.invMass=1/Math.max(1,e.physicsBody.mass);
+          e.physicsBody.gravity=1;e.physicsBody.vel=[0,0,0];e.physicsBody.angVel=[0,0,0];
+          physicsWorld.wake(e.physicsBody);
+          current.spawnedProps??=[];if(!current.spawnedProps.includes(e))current.spawnedProps.push(e);
         }
+        if(!e.isVehicleEntity){
+          // Use the exact same dynamic-model renderer as player Spawnmenu props.
+          // Static/frozen map props keep their original transform and immovable body.
+          await this.addDynamicModel(e,mdl);
+        }else{
         for(const g of mdl.groups){
           const transformed=[];
           const isDynamic=!!e.dynamic;
@@ -8365,6 +8378,7 @@ const renderer={
           if(pot)gl.generateMipmap(gl.TEXTURE_2D);
           const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(transformed),gl.STATIC_DRAW);
           this.modelGroups.push({src:g.data,set:mdl.set,buf,count:transformed.length/5,tex,w:img.w,h:img.h,name:e.model,dynamic:isDynamic,physicsBody:e.physicsBody,entity:e,nocull:!!img.nocull,translucent:!!img.translucent||!!img.additive,alphatest:!!img.alphatest,additive:!!img.additive,alpha:Number(img.alpha??1),alphaTestReference:Number(img.alphaTestReference??.5)});
+        }
         }
       }else{
         this.failedModels++;sourceModelError('map prop render build',e.model,modelAssetSets.get(e)?.reason||'studio parser returned no model; no geometry uploaded');
@@ -11729,4 +11743,3 @@ console.info('[lua] library pass 1 ready (string.format fixed, table.Copy deep, 
 </script>
 </body>
 </html>
-
